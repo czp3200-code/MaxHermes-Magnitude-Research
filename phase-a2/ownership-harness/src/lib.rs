@@ -153,7 +153,7 @@ impl<T> CallerGuard<T> {
     }
 
     pub fn handoff(mut self) -> BindingLease<T> {
-        self.lease.take().expect("caller guard already handed off")
+        match self.lease.take() { Some(lease) => lease, None => unreachable!("caller guard already handed off") }
     }
 }
 

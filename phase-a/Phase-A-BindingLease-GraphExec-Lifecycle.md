@@ -1,0 +1,190 @@
+# Phase A：BindingLease 所有权转移与 GraphExec 生命周期闭环（阶段性研究）
+
+- 项目：MaxHermes Local × Magnitude
+- 研究阶段：Phase A
+- 研究基线：`magnitudedev/magnitude`
+- 固定 Commit：`d55e0b301857fac8f44dfac7db367a4d32c02b81`
+- Commit 标题：`fix(cuda): retire stream state with cuStreamSynchronize in drain, graph upload, and graph cost calibration (#427)`
+- 本文状态：源码核验阶段性结果；不代表 Phase A 全部关闭
+- 证据原则：仅把固定 Commit 中可定位的源码作为事实；不把默认分支搜索结果或发布说明当作固定版本证据
+
+## 1. 本轮目标与范围
+
+不重复 Allocator、Blocks、HostMapped、NativeGraphPool、Completion 的基础研究，直接检查：
+
+1. Upload Mirror → CUDA Graph memcpy node 的创建、参数绑定、Replay 与资源存活。
+2. BindingLease 在匹配、更新、提交、完成之间的所有权转移。
+3. `resolve_encoded_lease()` 对成功、可完成失败、Unfenced 失败的处理。
+4. GraphExecOwner、DirectSubmission、quarantine 与 GraphPool census 的销毁顺序。
+
+## 2. 核验后的核心结论
+
+### 2.1 BindingLease 是 completion-owned 强引用集合
+
+源码：`inference/seismic/runtime/src/native/graph_replays.rs`
+
+- L32-L37：`OwnedDep = Arc<dyn Any + Send + Sync>`；`WeakDep = Weak<dyn Any + Send + Sync>`。
+- L39-L69：全局 `QUARANTINED_LEASES` 保存无法确认完成的 Lease；`BindingLease` 内部以 `Vec<OwnedDep>` 持有资源；`quarantine(self)` 将强引用转入全局 quarantine。
+- L44-L46 的类型注释明确说明 Lease 在 replay 前取得，之后移动到 committed submission，或在 unfenced partial issue 时隔离。
+
+源码：`inference/seismic/runtime/src/native/mod.rs`
+
+- L4295-L4324：`submit_after_transfers_inner` 在匹配、更新或发出 replay 之前，将 `retained`、全部 access allocations、timeline 对象和 stamp 对象放入 Lease。
+- L4409：编码结果进入 `resolve_encoded_lease`。
+- L4421：完成对象发布到各 allocation 的 `record_device_use` fence。
+- L4453-L4458：构造 `NativeSubmission` 并把 Lease 移入其 `_lease` 字段。
+- L4094-L4103：`NativeSubmission` 的字段包含 route、gates、barriers、`_lease`。
+- L4128-L4134：`NativeSubmission::drop` 首先调用 `self.route.retire()`；随后 Rust 自动释放字段，Lease 因而晚于 route retirement 释放。
+
+结论：Lease 不只是“帮忙延长 Arc 生命周期”，它将资源的释放边界绑定到 Submission 的 retirement 过程。
+
+### 2.2 Upload Mirror 的 memcpy node 不拥有 Host/Device Allocation
+
+源码：`inference/seismic/backends/cuda/src/direct.rs`
+
+- L996-L1013：`UploadNode` 记录 placeholder 地址、动态源/目标 identity、地址、长度及 enabled 状态。
+- L1029：`DirectGraphBuilder` 的 `retained_owners` 用于持有外部 kernel node 所需的 owner（例如 PeerModule）；注释明确指向 GraphExecOwner。
+- L1096-L1098：`retain_owner` 以 Arc 去重持有外部 owner。
+- L1104-L1130 附近：`upload` 把 HtoD memcpy node 放进 graph，并记录初始 placeholder 参数。
+- L1442-L1480：`instantiate` 将 graph 实例化、上传并同步后，创建 GraphExecOwner；`retained_owners` 从 builder 转移到 owner。
+- L1494-L1515：GraphExecOwner 持有 driver executable、census、Device 和外部 owner；Drop 先销毁 exec，再归还 graph census。
+- L1733-L1785：`bind_upload` 比较 identity/address/bytes；变化时调用 `set_upload` 更新 memcpy node 参数。
+- L1789-L1820：禁用 upload 时恢复永久 placeholder 并关闭节点。
+
+关键区分：`UploadNode` 保存的是地址参数和身份标签；它不是 Host/Device Allocation 的强所有权容器。动态镜像内存的强引用由 submission 的 Lease / access 路径保障。
+
+### 2.3 Upload Mirror 如何进入 Graph binding 与 replay
+
+源码：`inference/seismic/runtime/src/native/cuda.rs`
+
+- L885 附近：Graph DAG 构建遇到 `run.mirrors_upload` 时，从 `list.upload_mirror` 取得 Host/Device Allocation，构造 memcpy node。
+- L1000-L1030：`launch_bound` 纳入 Host identity/address、Device identity/address 和 bytes；同时把 Host/Device weak refs 放入 deps。
+- L1360-L1395：`bind_launches` 在 Launches 更新时调用 `graph.bind_upload`；无镜像数据时调用 `disable_upload`。
+- L1540-L1608：`shaped` 和 `collect_segment_deps` 将镜像的身份/地址/长度纳入绑定描述，并收集弱依赖。
+
+源码：`inference/seismic/runtime/src/native/graph_replays.rs`
+
+- L399-L417 附近：GraphBinding 的 Bound 状态保存 launch、word 与 weak deps；`is_live` 通过 weak strong_count 检查依赖是否仍存活。
+- L1176-L1229：`replay_with_deps` 在绑定不匹配时先标记 Unbound，执行 update；全部更新成功后才发布 Bound 元数据；更新失败则丢弃被部分修改的 graph instance。
+- L1258-L1274：`unbind` 将相关绑定标记为 Unbound，并执行 backend-specific forget。
+- L1295-L1330：被驱逐且仍在飞行中的 Graph instance 延迟进入 pending_drop，直到 idle。
+
+结论：WeakDep 负责判断缓存绑定是否仍有效；BindingLease 负责确保当前 submission 使用的资源在 GPU 完成前不被释放。二者职责互补，不能互相替代。
+
+### 2.4 GraphExec 所有权从 DirectGraph 转交到 DirectSubmission
+
+源码：`inference/seismic/backends/cuda/src/direct.rs`
+
+- L1494-L1515：`GraphExecOwner` 是实例化 CUDA GraphExec 的共享 owner；Drop 先执行 `drop(self.exec.take())`，再调用 `self.device.graphs().dropped(self.census)`。
+- L1520-L1527：`DirectGraph` 持有 `Arc<GraphExecOwner>` 及 launch completion event。
+- L1621-L1625：`DirectGraph::idle` 通过 `self.launched.query()` 判断此前 launch 是否完成。
+- L2556-L2605：`DirectBatch::replay` 发起 graph launch；随后将 `graph.exec.clone()` 放入 batch 的 `replayed` 列表（同一 GraphExec 去重），并记录 launched event。
+- L2870-L2898 附近：`DirectSubmission` 持有 replayed GraphExecOwner 列表，直到 end event 完成或进入 quarantine。
+- L2987-L3008：Drop 检查 complete 标志；否则尝试 end event synchronize。若不能确认完成，调用 `quarantine_execs`；若完成，回收 end/start/marks events。
+- L293-L303：`QUARANTINED_EXECS` 是进程级 GraphExec quarantine，防止仍可能执行的 GPU 工作遇到提前 `cuGraphExecDestroy`。
+
+结论：调用方提前 drop DirectGraph 不会直接销毁正在执行的 GraphExec，因为 DirectSubmission 已经取得独立 Arc。只有 submission 完成并释放最后一个 owner 后，GraphExecOwner 才能 Drop。
+
+### 2.5 resolve_encoded_lease 与部分失败
+
+源码：`inference/seismic/runtime/src/native/mod.rs`
+
+- L4613-L4628：`resolve_encoded_lease` 将成功编码或带 committed completion 的 EncodeFailure 归一化为 RouteSubmission，并把 Lease 一并返回。
+- 若错误为 `CallError::Unfenced`，调用 `lease.quarantine()`。
+- 其他错误返回 Err，局部 Lease 随作用域释放；这要求错误路径已经证明没有未受 fence 保护的 GPU 访问，或 committed 部分已经由 completion 管理。
+
+源码：`inference/seismic/runtime/src/native/cuda.rs`
+
+- L90-L103：`commit_batch_error` 将 `IssueAndCompletionFailed` 映射为 `CallError::Unfenced`，明确要求上层 quarantine BindingLease。
+- `encode_upload_mirror` L348-L370：单独的 mirror copy 使用 DirectBatch；issue 失败后尝试 abandon 建立 fence，若 fence 也失败则返回 Unfenced。
+
+重要区分：这里有两层 quarantine：
+1. `BindingLease::quarantine` 保留 allocation、timeline、stamp 等 backing resources。
+2. `quarantine_execs` 保留 GraphExecOwner，防止 executable 在不确定的 GPU work 仍在执行时被销毁。
+
+二者不能混为同一个容器。
+
+## 3. 已证实的生命周期链
+
+正常 Graph replay：
+
+`资源强引用进入 BindingLease`
+→ `Graph binding 检查 WeakDep`
+→ `必要时更新 memcpy/kernel 参数`
+→ `cuGraphLaunch`
+→ `DirectSubmission 持有 Arc<GraphExecOwner>`
+→ `End Event`
+→ `completion/retire`
+→ `BindingLease 释放`
+→ `最后一个 GraphExecOwner drop`
+→ `GraphExec destroy`
+→ `GraphPool census 归还`
+
+异常链：
+
+- 更新中途失败：GraphBinding 先 Unbound；失败后 discard instance，不发布半更新绑定。
+- Launch 之前失败：若没有任何 GPU work issue，普通错误返回，Lease 可释放。
+- GPU work 已 issue，但无法建立 completion fence：Lease quarantine；GraphExec 也必须 quarantine；不得按普通 Drop 销毁。
+- 有 committed 部分且可证明完成：completion route 接管退休责任，Lease 随 submission 生命周期保存。
+
+## 4. 固定 Commit 的额外 Graph 生命周期边界
+
+固定 Commit 的提交说明和 diff 证实：
+
+- `Device::drain` 对 compute 和 fill streams 分别先做 blocking synchronize，再做 direct synchronize。
+- `DirectGraphBuilder::instantiate` 在 `cuGraphUpload` 后先 synchronize，再调用 `synchronize_direct`。
+- Graph cost calibration 的 `prepared` 同样在 upload 后 direct synchronize。
+- `idle_streams` 使用 stream query；图录制前显式检查 compute/fill 两条 stream 都 idle。
+
+证据文件：
+- `inference/seismic/backends/cuda/src/executor.rs`
+- `inference/seismic/backends/cuda/src/direct.rs`
+- `inference/seismic/backends/cuda/src/graph_cost.rs`
+- `inference/seismic/runtime/src/native/cuda.rs`
+
+此处是 Graph 生命周期闭环的前置条件：Graph 实例化和上传并非纯 CPU 元数据操作，上传会向 device stream 排入异步工作，因而必须先将 stream 状态退休，后续 graph recording 才能依赖 idle invariant。
+
+## 5. 结论分级
+
+### A. 源码直接证实
+
+1. BindingLease 在 replay 匹配、更新、发出之前构建。
+2. Lease 包含 retained owner、access allocation、timeline 与 stamp。
+3. Upload Mirror 的 Host/Device identity、address、bytes 参与 CUDA graph binding。
+4. WeakDep 只观察资源存活，不延长资源生命周期。
+5. DirectSubmission 持有 GraphExecOwner 的 Arc，直到 completion。
+6. 无法建立 completion fence 时，Lease 与 GraphExec 分别进入不同 quarantine。
+7. GraphExecOwner Drop 先销毁 executable，再归还 graph census。
+8. 固定 Commit 在 Graph upload 后显式退休 stream-level 状态。
+
+### B. 源码支持的推论
+
+1. BindingLease 与 GraphExecOwner 是两条并行的生命周期保护链：前者保护 Graph 引用的 backing resources，后者保护执行对象本身。
+2. Graph cache 的 WeakDep 失效检查与 Submission Lease 强引用结合，避免缓存复用已释放地址，同时避免当前运行资源被提前回收。
+3. Upload Mirror 的动态地址更新安全性依赖“先完成旧 graph launch，再更新参数”和“新 submission 在更新前已取得资源强引用”两项约束。
+
+### C. 尚待进一步验证
+
+1. `EncodeFailure::completion` 对每种 committed/uncommitted 失败形态的完整分支语义。
+2. `submit_upload_mirror` 的独立 mirror-copy 失败路径中，所有 access permit、completion publication 和 Lease quarantine 的先后关系。
+3. GraphExec 的底层 driver wrapper 最终如何调用 `cuGraphExecDestroy`，以及销毁期间 context mutex 的锁行为。
+4. process-global quarantine 是否存在明确的回收/进程终止策略；目前观察到的是静态强引用容器，不应推断它会自动回收。
+5. Graph replay 更新与多 submission 并发之间，`TakenGraphs`、checked_out、event query 和 driver context lock 的完整互斥证明。
+
+## 6. 下一轮精确任务
+
+不重复本报告已证实部分，继续：
+
+1. 完整展开 `EncodeFailure::completion`、`Committed`、`IssuedWork` 的状态机。
+2. 逐分支审计 `submit_upload_mirror`：Host/Device access、queue ordering、encode、partial completion、record_device_use、permit release。
+3. 从 `DirectSubmission::drop` 继续追到底层 driver Event/GraphExec Drop，验证真实 CUDA API 销毁点。
+4. 检查 GraphExec update 的 idle/query、`TakenGraphs` checkout 和 pending_drop 之间的竞争窗口。
+5. 对每个异常出口列出：是否已 issue、是否有 fence、谁持有 allocation、谁持有 GraphExec、何时允许 Drop。
+
+## 7. 源码入口
+
+- [固定 Commit](https://github.com/magnitudedev/magnitude/commit/d55e0b301857fac8f44dfac7db367a4d32c02b81)
+- [graph_replays.rs](https://github.com/magnitudedev/magnitude/blob/d55e0b301857fac8f44dfac7db367a4d32c02b81/inference/seismic/runtime/src/native/graph_replays.rs)
+- [native/mod.rs](https://github.com/magnitudedev/magnitude/blob/d55e0b301857fac8f44dfac7db367a4d32c02b81/inference/seismic/runtime/src/native/mod.rs)
+- [native/cuda.rs](https://github.com/magnitudedev/magnitude/blob/d55e0b301857fac8f44dfac7db367a4d32c02b81/inference/seismic/runtime/src/native/cuda.rs)
+- [backends/cuda/src/direct.rs](https://github.com/magnitudedev/magnitude/blob/d55e0b301857fac8f44dfac7db367a4d32c02b81/inference/seismic/backends/cuda/src/direct.rs)

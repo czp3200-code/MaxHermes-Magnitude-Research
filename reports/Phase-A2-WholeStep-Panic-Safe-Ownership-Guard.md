@@ -187,6 +187,24 @@ NVIDIA CUDA Driver API 文档对 `cuEventRecord`、`cuEventQuery`、`cuStreamQue
 - https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html
 - https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GRAPH.html
 
+### 4.4 固定 Commit 的查询错误分类
+
+进一步读取 `backends/cuda/src/driver.rs`：
+
+- `classify_query_status`：0 → `Ok(true)`；`CUDA_ERROR_NOT_READY` → `Ok(false)`；其他任何代码 → `Err(code)`。
+- `Driver::check` 只把非零返回码包装成 `DriverError`，不会判断该错误来自当前 API，还是 NVIDIA 文档所说的先前异步 launch。
+- `DriverError::is_device_loss` 使用显式错误码集合（包括 illegal address、launch timeout/failed、assert、illegal instruction 等）。
+- `is_busy` 也把 code 46（DEVICE_UNAVAILABLE）列为 busy，而 `is_device_loss` 同时包含 code 46；两者不是互斥分类，不能直接拿一个 bool 当作资源安全判据。
+- `Event::Drop` 在成功进入 Context 时调用 event destroy；`GraphExec::Drop` 会进入 `changing_memory()` 后调用 graph exec destroy。
+
+因此，后续必须逐错误码定义三态结果，而不是简单二态“成功/失败”：
+
+1. **Completed**：有明确 completion proof。
+2. **TerminalFault**：有明确证据表明该 context/device 的相关执行已终止。
+3. **Uncertain**：既没有完成证明，也不能证明执行已终止；必须保留资源与 host-gated permit。
+
+特别要验证 code 46 的 busy/device-loss 双重归类，以及异步执行错误如何影响 `cuEventQuery`、`cuStreamQuery` 与 `cuStreamSynchronize` 的资源安全决策。
+
 ## 5. 故障注入设计
 
 现有 `CompiledWholeStep::fail_next_event_record` 是 Result 错误注入，不是 Rust panic 注入；`FAIL_AFTER_PUBLICATION` 是提交发布后的 unwind 测试，也不能覆盖 Graph Launch 与 completion record 之间的窗口。

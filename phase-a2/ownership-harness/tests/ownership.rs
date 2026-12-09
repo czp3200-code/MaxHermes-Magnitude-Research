@@ -221,3 +221,53 @@ fn explicit_completion_retirement_releases_submission_resources() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert!(quarantine.is_empty());
 }
+
+
+#[test]
+fn event_query_error_does_not_release_in_flight_resources() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let quarantine = Arc::new(Quarantine::new());
+    let phase = SharedPhase::new();
+    let mut driver = FakeCudaDriver::new([Step::Ok, Step::Ok, Step::Ok, Step::Ok]);
+    driver.query = Err(FakeError("event_query"));
+
+    let mut submission = issue_whole_step(
+        &mut driver,
+        vec![resource(&drops)],
+        phase.clone(),
+        Arc::clone(&quarantine),
+    )
+    .unwrap();
+
+    assert_eq!(submission.query(&mut driver), Err(FakeError("event_query")));
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(submission);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(quarantine.len(), 1);
+    assert_eq!(phase.get(), Phase::Uncertain);
+}
+
+#[test]
+fn event_synchronize_error_does_not_release_in_flight_resources() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let quarantine = Arc::new(Quarantine::new());
+    let phase = SharedPhase::new();
+    let mut driver = FakeCudaDriver::new([Step::Ok, Step::Ok, Step::Ok, Step::Ok]);
+    driver.sync = Err(FakeError("event_synchronize"));
+
+    let mut submission = issue_whole_step(
+        &mut driver,
+        vec![resource(&drops)],
+        phase.clone(),
+        Arc::clone(&quarantine),
+    )
+    .unwrap();
+
+    assert_eq!(
+        submission.synchronize(&mut driver),
+        Err(FakeError("event_synchronize"))
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(submission);
+    assert_eq!(quarantine.len(), 1);
+}

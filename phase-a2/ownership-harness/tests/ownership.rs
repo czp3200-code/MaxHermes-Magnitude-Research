@@ -25,7 +25,7 @@ enum Step {
     Panic,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct FakeError(&'static str);
 
 struct FakeCudaDriver {

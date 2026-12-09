@@ -1,0 +1,24 @@
+name: Phase A-2 CPU ownership harness
+
+on:
+  push:
+    branches:
+      - phase-a2/ownership-harness
+    paths:
+      - "phase-a2/ownership-harness/**"
+      - ".github/workflows/phase-a2-cpu.yml"
+  pull_request:
+    paths:
+      - "phase-a2/ownership-harness/**"
+      - ".github/workflows/phase-a2-cpu.yml"
+
+jobs:
+  cpu-ownership:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: phase-a2/ownership-harness
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --all-targets

@@ -181,7 +181,81 @@
 4. 检查 GraphExec update 的 idle/query、`TakenGraphs` checkout 和 pending_drop 之间的竞争窗口。
 5. 对每个异常出口列出：是否已 issue、是否有 fence、谁持有 allocation、谁持有 GraphExec、何时允许 Drop。
 
-## 7. 源码入口
+
+## 8. 深入补证：EncodeFailure、IssuedWork 与真实 GraphExec destroy
+
+### 8.1 EncodeFailure 的 committed-prefix 语义
+
+源码：`inference/seismic/runtime/src/native/mod.rs` L5028-L5048
+
+`EncodeFailure` 有两个字段：
+- `error`：编码/提交过程中发生的错误。
+- `committed: Option<Committed>`：失败前是否已有一段设备工作真正提交。
+
+`completion(self)` 的行为：
+- `Some(submitted)`：返回 `Ok(RouteSubmission::Failed(IssuedFailure { submitted, issue }))`。这不是把错误吞掉，而是将已提交前缀包装成一个可等待的 completion；后续 completion outcome 才报告 issue。
+- `None`：返回原始错误，表示完全没有提交任何设备工作。
+
+因此，`resolve_encoded_lease` 的关键语义是：只要 committed-prefix 有 completion，Lease 就跟着 RouteSubmission 返回；完全未提交则可直接返回错误；Unfenced 不能进入普通释放路径，必须 quarantine。
+
+### 8.2 IssuedWork 是 panic/unwind 的临时所有权桥
+
+源码：`inference/seismic/runtime/src/native/mod.rs` L4295-L4324、L4409-L4458、L4762-L4778
+
+`IssuedWork(Option<Arc<RouteSubmission>>)` 在 Lease 建立后声明，编码成功并创建 route 后立刻接管 route。它有两个出口：
+- 正常路径：`take()` 把 route 转交给 NativeSubmission。
+- unwind 路径：Drop 调用 `route.retire()`，等待 work 结束后，函数局部变量才继续析构，Lease 才可能释放。
+
+这补上了普通成功/错误返回之外的异常路径：即使在 fence publication 或 trace 等后续步骤发生 panic，也不能让已经 issue 的工作在 backing resource 释放后继续访问内存。
+
+### 8.3 Committed 与 RouteSubmission 的完成语义
+
+源码：`inference/seismic/runtime/src/completion.rs` L1-L160
+
+- `DeviceCompletion::retire` 等待 `ended()`，不论工作成功或 faulted，工作结束本身即可作为释放 backing resource 的边界；fault 会通过 submitter/outcome 传播。
+- `IssuedFailure::outcome` 等待 committed prefix：若 prefix 正常结束，返回原始 issue；若等待/完成失败，则升级为 `CallError::Unfenced`。
+- `RouteSubmission::finish` 对 Committed 等待其结束；对 Failed 等待 prefix 并返回失败 outcome。
+- `RouteSubmission::committed` 使 allocation queue-order 依然能对 committed prefix 建立依赖。
+
+重要结论：**“执行结果失败”与“执行是否已经结束”是两件事。** 只要能证明已提交的前缀已结束，即使最终结果是错误，也可以安全释放该前缀使用的 backing resources。
+
+### 8.4 GraphExec 最底层确实调用 cuGraphExecDestroy
+
+源码：`inference/seismic/backends/cuda/src/driver.rs`
+
+- L3015-L3020：`GraphExec` 持有 raw driver handle 与 Context。
+- L3148-L3158：Drop 通过 `context.driver.graph_exec_destroy` 调用 CUDA Driver API 的 `cuGraphExecDestroy`；调用前先 `context.enter()`，并取得 `context.changing_memory()` guard。
+- L3023-L3034：GraphExec upload 会调用 graph upload driver entry point；注释指出 upload 应在无 device work queued 时完成，因为 driver setup 可能等待 host-spinning kernel。
+- `direct.rs` L1509-L1515：GraphExecOwner 明确先 drop driver GraphExec，再归还 GraphPool census。
+
+### 8.5 pending_drop 与 driver context mutex 的关系
+
+源码：`inference/seismic/runtime/src/native/graph_replays.rs` L226-L233、L1295-L1330。
+
+`pending_drop` 注释明确指出：在 CUDA 这类 `updates_in_flight() == false` 的 backend，`cuGraphExecDestroy` 可能在持有 driver context mutex 时同步等待。因此，若 Graph 仍在 GPU 飞行中就立即销毁，可能形成锁等待风险。被驱逐的 Graph 会先放进 `pending_drop`，直到 `graph.idle() == Ok(true)` 才允许 Drop。
+
+CUDA 的 `RecordedGraph::idle` 在 `native/cuda.rs` L75-L92 委托给 `DirectGraph::idle`；`DirectGraph::idle` 在 `direct.rs` L1621-L1625 使用 `launched.query()`，不主动等待。
+
+### 8.6 更新后的结论分级
+
+**A. 新增源码直接证实**
+1. EncodeFailure committed=None 表示没有已提交工作；Some 表示已有 committed prefix，包装为 RouteSubmission::Failed。
+2. IssuedWork 的 Drop 在 unwind 时主动 retire route，保证 Lease 不早于已 issue 工作释放。
+3. Committed work faulted 但已 ended，仍可作为 backing resource release boundary；错误仍由 outcome 传播。
+4. 最底层 GraphExec Drop 通过 driver function pointer 调用 `cuGraphExecDestroy`，并持有 context-current 与 changing-memory guard。
+5. CUDA pending_drop 延迟仍在飞行中的 Graph 销毁，规避 destroy 同步等待与 context mutex 的交互风险。
+
+**B. 当前推论**
+- 系统在两个层面分别保护资源与执行对象：IssuedWork/BindingLease/RouteSubmission 负责 backing resources；DirectSubmission/GraphExecOwner/quarantine/pending_drop 负责 executable 的寿命。
+- GraphExec 销毁不应只看 Arc strong_count；还必须满足 submission completion 或显式 quarantine。Arc 是持有关系，Event/Completion 才是 GPU 完成证明。
+
+**C. 仍未关闭**
+1. `submit_upload_mirror` 的每个错误分支与 `IssuedWork` 是否有相同级别的 unwind 保护，需要逐行继续核对。
+2. `DirectBatch::replay` 在 graph launch 成功、后续 launched event record 失败时，`replayed` 与 fence 的所有权接管点需要逐分支审计。
+3. `TakenGraphs` checkout 释放与 Graph cache eviction / update 的完整并发交错仍需建立状态表。
+4. `GraphExec::drop` 忽略 destroy 返回码的后果与 device-loss 情况仍需核对，不应推断 destroy 总能成功。
+
+## 9. 源码入口
 
 - [固定 Commit](https://github.com/magnitudedev/magnitude/commit/d55e0b301857fac8f44dfac7db367a4d32c02b81)
 - [graph_replays.rs](https://github.com/magnitudedev/magnitude/blob/d55e0b301857fac8f44dfac7db367a4d32c02b81/inference/seismic/runtime/src/native/graph_replays.rs)

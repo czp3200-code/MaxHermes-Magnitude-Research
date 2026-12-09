@@ -262,3 +262,84 @@ CUDA 的 `RecordedGraph::idle` 在 `native/cuda.rs` L75-L92 委托给 `DirectGra
 - [native/mod.rs](https://github.com/magnitudedev/magnitude/blob/d55e0b301857fac8f44dfac7db367a4d32c02b81/inference/seismic/runtime/src/native/mod.rs)
 - [native/cuda.rs](https://github.com/magnitudedev/magnitude/blob/d55e0b301857fac8f44dfac7db367a4d32c02b81/inference/seismic/runtime/src/native/cuda.rs)
 - [backends/cuda/src/direct.rs](https://github.com/magnitudedev/magnitude/blob/d55e0b301857fac8f44dfac7db367a4d32c02b81/inference/seismic/backends/cuda/src/direct.rs)
+
+
+## 10. 深入补证：DirectBatch 提交失败与独立 Upload Mirror 路径
+
+### 10.1 DirectBatch replay 的 launch / fence 接管顺序
+
+源码：`inference/seismic/backends/cuda/src/direct.rs` L2556-L2605、L2617-L2655、L2745-L2840、L2987-L3008。
+
+`DirectBatch::replay` 的关键顺序是：
+1. 确保 batch 已开始。
+2. 对 host-gated graph 先取得 flight permit。
+3. 调用 GraphExec launch。
+4. 将 `Arc<GraphExecOwner>` 放入 `self.replayed`（按 Arc identity 去重）。
+5. arm `BatchFence`。
+6. 记录 graph 的 launched event。
+
+随后 `commit` / `commit_no_sync` 进入 `end`：
+- End event 成功记录并 flush：解除 BatchFence，把 replayed owners 转入 DirectSubmission。
+- End event 失败且允许同步：尝试 stream synchronize；同步成功则可以释放 graph owners 并返回 issue error；同步失败则 quarantine graph owners。
+- End event 失败且不允许同步（host-gated）：立即 quarantine graph owners，并 forget host-gated permit，避免同步等待一个仍停在 host gate 上的 stream。
+
+`BatchFence` 在 DirectBatch unwind 时先于其余字段析构并尝试 stream synchronize，确保普通 unwind 尽量先退休 work。但其 Drop 忽略 synchronize 返回值；这不是成功 fence 的证明。是否存在可触发且会跨越这个 RAII fallback 的 panic/unwind 情形，需要继续检查调用方和 panic safety contract，不能仅凭这个 guard 就宣称所有 unwind 都已被完全保护。
+
+### 10.2 CUDA encode 如何将部分失败映射为 completion 或 Unfenced
+
+源码：`inference/seismic/runtime/src/native/cuda.rs` L95-L215、L215-L245。
+
+- `commit_batch` 把 DirectBatch commit 成功包装成 `Committed::Cuda`；失败包装为 uncommitted EncodeFailure。
+- 普通非 host-gated work：issue 失败后调用 `batch.abandon()`。若拿到 `Some(fenced)`，以 `committed: Some(Committed::Cuda(fenced))` 返回；后续 `EncodeFailure::completion` 会生成 `RouteSubmission::Failed`，保留 Lease 直到已提交前缀结束。
+- abandon 无法建立 fence：返回 `Unfenced`，由上层 quarantine Lease；DirectBatch 的 end 路径也 quarantine 已 replay 的 GraphExec。
+- host-gated work 必须走 `commit_no_sync` / `abandon_no_sync`。End event 失败时不进行可能死锁的 stream synchronize，而是 quarantine executable/backing resources。
+- host-gated whole-step partial prefix 是特殊情况：即使 abandon 得到一个 fenced submission，也不会把它伪装成普通 committed prefix；源码显式 forget fence 和 retained owner，返回 Unfenced，避免 coordinator 把错误理解成可正常完成并提前打开 gate。
+
+这说明 EncodeFailure 的 committed-prefix 机制有边界：普通有 fence 的部分工作可以作为 Failed completion；host-gated whole-step 的部分前缀不能按同样方式暴露给 coordinator。
+
+### 10.3 独立 submit_upload_mirror 路径
+
+源码：`inference/seismic/runtime/src/native/mod.rs` L4633-L4700；`native/cuda.rs` L348-L370。
+
+这个路径与“把 memcpy node 嵌入 CUDA Graph 并随 Graph Replay 执行”不同。它是单独的 HtoD copy submission：
+1. 对 Host allocation 取得 read access，对 Device allocation 取得 write access。
+2. 按 NativeQueue::Compute 建立 queue ordering，并收集前置 completion fences。
+3. 通过 `cuda::encode_upload_mirror` 编码一个 DirectBatch upload。
+4. 成功后将同一个 completion route 发布到 Host 和 Device allocation 的 `record_device_use`。
+5. 只有在 completion 已发布后才释放 access permits。
+
+失败分支：
+- 若 EncodeFailure 带 committed prefix，先把 completion route 发布到两侧 allocation，再返回原始 issue error；两侧 allocation fence 因而仍能等待已提交的 copy。
+- 若失败为 Unfenced，创建一个新的 BindingLease，把 Host/Device allocations 放进去并 quarantine。
+- 其他错误返回前没有已 issue 的未 fenced copy，permits 随作用域退出。
+
+这一路径不使用 graph replay 的 BindingLease 来管理正常成功 copy，而依靠 allocation-level completion publication；只有 Unfenced 分支才创建 quarantine Lease。
+
+### 10.4 更新后的异常出口矩阵
+
+| 情况 | 是否可能已 issue | 完成证明 | 资源保护 / 处置 |
+|---|---|---|---|
+| Graph binding/update 在 launch 前失败 | 否（本次 replay 未 launch） | 不需要 GPU fence | Graph instance discard；当前 Lease 按未提交错误路径释放 |
+| 普通 DirectBatch issue 失败，abandon 成功 | 是，可能有 prefix | DirectSubmission end event | EncodeFailure committed-prefix；Lease 交给 RouteSubmission::Failed |
+| 普通 DirectBatch issue 失败，abandon/sync 失败 | 是或不确定 | 无 | BindingLease quarantine + GraphExec quarantine |
+| host-gated commit/abandon event 失败 | 是或不确定 | 不做可能死锁的 stream sync | GraphExec quarantine；Lease quarantine；保留 host-gated permit |
+| whole-step host-gated partial prefix | 是 | 即使有局部 fence，也不向 coordinator 暴露为普通 committed | forget 局部 fence/retained；返回 Unfenced；上层 quarantine |
+| 独立 Upload Mirror copy 成功 | 是 | completion route | 发布 Host/Device allocation fences，再释放 permits |
+| 独立 Upload Mirror copy Unfenced | 是或不确定 | 无 | Host/Device allocation 放入 Lease quarantine |
+
+## 11. 目前的闭环判断
+
+Phase A 的主干闭环已由固定 Commit 源码串通：
+
+`BindingLease acquisition`
+→ `WeakDep validation / graph update`
+→ `DirectBatch::replay`
+→ `GraphExecOwner retained by DirectSubmission`
+→ `End Event or Unfenced quarantine`
+→ `RouteSubmission::retire / NativeSubmission::drop`
+→ `BindingLease release`
+→ `GraphExecOwner final Drop`
+→ `cuGraphExecDestroy`
+→ `GraphPool census release`
+
+但 Phase A 仍不应标记为完全关闭：`TakenGraphs` checkout 与 cache eviction/update 的竞争窗口、panic unwind 下 BatchFence synchronize 失败的处置，以及 driver destroy 与 changing-memory gate 的并发关系，仍需继续审计。

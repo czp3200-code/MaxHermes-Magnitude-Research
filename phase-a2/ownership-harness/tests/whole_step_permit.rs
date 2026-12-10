@@ -114,10 +114,11 @@ fn issued_unfenced_drop_is_terminal_and_rejects_future_acquire() {
     let tracker_quarantine = Arc::new(TrackerQuarantine::default());
     let drops = Arc::new(AtomicUsize::new(0));
     let debit = Arc::new(AtomicUsize::new(0));
+    let retained_quarantine = Arc::new(Quarantine::new());
 
     let guard = WholeStepLaunchGuard::acquire(
         &tracker,
-        retained(&drops, &debit, Arc::new(Quarantine::new())),
+        retained(&drops, &debit, Arc::clone(&retained_quarantine)),
         phase_at(Phase::IssuedUnfenced),
         Arc::clone(&tracker_quarantine),
     ).unwrap();
@@ -128,6 +129,7 @@ fn issued_unfenced_drop_is_terminal_and_rejects_future_acquire() {
         Some(TrackerAcquireError::Quarantined)
     );
     assert!(tracker.snapshot().quarantined);
+    assert_eq!(retained_quarantine.len(), 1);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     assert_eq!(debit.load(Ordering::SeqCst), 1);
 }

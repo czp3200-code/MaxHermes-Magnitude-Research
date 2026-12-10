@@ -480,7 +480,7 @@ impl WholeStepLaunchPermit {
         true
     }
 
-    pub fn release_not_submitted(mut self) {
+    pub fn release_not_submitted(mut self) -> bool {
         let mut state = recover_lock(&self.tracker.state);
         let valid = self.decrement_encoding(&mut state);
         if !valid {
@@ -488,14 +488,16 @@ impl WholeStepLaunchPermit {
             self.quarantine.retain(Arc::clone(&self.tracker));
         }
         self.armed = false;
+        valid
     }
 
-    fn finish_ok(&mut self, completion_id: u64) {
+    fn finish_ok(&mut self, completion_id: u64) -> bool {
         if !self.armed {
-            return;
+            return false;
         }
         let mut state = recover_lock(&self.tracker.state);
-        if self.decrement_encoding(&mut state) {
+        let valid = self.decrement_encoding(&mut state);
+        if valid {
             state.last_completion = Some(completion_id);
         }
         let must_quarantine = state.quarantined;
@@ -504,6 +506,7 @@ impl WholeStepLaunchPermit {
             self.quarantine.retain(Arc::clone(&self.tracker));
         }
         self.armed = false;
+        valid
     }
 
     fn quarantine_now(&mut self) {
@@ -569,11 +572,10 @@ impl<T> Drop for WholeStepLaunchGuard<T> {
     fn drop(&mut self) {
         match self.phase.get() {
             Phase::Prepared => {
-                if let Some(permit) = self.permit.take() {
-                    permit.release_not_submitted();
-                }
+                let safe_to_release = self.permit.take()
+                    .map_or(true, WholeStepLaunchPermit::release_not_submitted);
                 if let Some(retained) = self.retained.take() {
-                    retained.retire(Retirement::Completed);
+                    retained.retire(if safe_to_release { Retirement::Completed } else { Retirement::Uncertain });
                 }
             }
             Phase::Completed | Phase::TerminalFault => {
@@ -611,14 +613,17 @@ impl<T> WholeStepSubmission<T> {
     }
 
     pub fn complete(mut self, completion_id: u64) {
-        if self.phase.get() == Phase::FencedInFlight {
-            let _ = self.phase.transition(Phase::Completed);
-        }
-        if let Some(mut permit) = self.permit.take() {
-            permit.finish_ok(completion_id);
+        let safe_to_release = self.permit.take()
+            .map_or(false, |mut permit| permit.finish_ok(completion_id));
+        if safe_to_release {
+            if self.phase.get() == Phase::FencedInFlight {
+                let _ = self.phase.transition(Phase::Completed);
+            }
+        } else if self.phase.get() == Phase::FencedInFlight {
+            let _ = self.phase.transition(Phase::Uncertain);
         }
         if let Some(retained) = self.retained.take() {
-            retained.retire(Retirement::Completed);
+            retained.retire(if safe_to_release { Retirement::Completed } else { Retirement::Uncertain });
         }
     }
 

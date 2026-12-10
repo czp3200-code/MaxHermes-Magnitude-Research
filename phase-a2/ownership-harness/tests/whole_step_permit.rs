@@ -186,3 +186,26 @@ fn completion_query_error_can_be_classified_as_uncertain_without_releasing_resou
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     assert_eq!(debit.load(Ordering::SeqCst), 1);
 }
+
+
+#[test]
+fn quarantine_wakes_waiter_even_while_another_encoding_remains() {
+    let tracker = WholeStepTracker::new();
+    let tracker_quarantine = Arc::new(TrackerQuarantine::default());
+    let first = tracker.acquire(Arc::clone(&tracker_quarantine)).unwrap();
+    let second = tracker.acquire(Arc::clone(&tracker_quarantine)).unwrap();
+
+    let waiter_tracker = Arc::clone(&tracker);
+    let waiter = std::thread::spawn(move || {
+        waiter_tracker.wait_until_quiescent_or_quarantined()
+    });
+
+    drop(first); // Unknown Drop quarantines and wakes the waiter.
+    let observed = waiter.join().expect("waiter must be woken by quarantine");
+    assert!(observed.quarantined);
+    assert_eq!(observed.encoding, 1, "the other permit is still outstanding");
+
+    drop(second);
+    assert_eq!(tracker.snapshot().encoding, 0);
+    assert_eq!(tracker_quarantine.len(), 1, "tracker is retained exactly once");
+}

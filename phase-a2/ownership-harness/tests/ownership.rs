@@ -149,7 +149,8 @@ fn caller_guard_quarantines_retained_lease_after_issued_unfenced_unwind() {
     let lease = BindingLease::new(vec![resource(&drops)], Arc::clone(&quarantine));
     let caller = CallerGuard::new(lease, phase.clone());
 
-    phase.set(Phase::IssuedUnfenced);
+    phase.transition(Phase::SubmittingUnknown).unwrap();
+    phase.transition(Phase::IssuedUnfenced).unwrap();
     let result = catch_unwind(AssertUnwindSafe(|| {
         let _caller = caller;
         panic!("injected caller unwind");

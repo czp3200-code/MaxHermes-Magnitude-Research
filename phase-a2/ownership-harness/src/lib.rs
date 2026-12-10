@@ -355,3 +355,294 @@ where
     phase.transition(Phase::FencedInFlight).expect("completion fence installed");
     Ok(guard.disarm())
 }
+
+
+// ---------------------------------------------------------------------------
+// WholeStepLaunchPermit lifecycle model.
+//
+// This is a CPU-only executable model of the caller-side permit + retained
+// aggregate contract. It intentionally fails closed on implicit Drop once
+// submission may have started. It is not a production CUDA implementation.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackerSnapshot {
+    pub encoding: usize,
+    pub quarantined: bool,
+    pub quarantine_epoch: usize,
+    pub waiter_wakeups: usize,
+    pub last_completion: Option<u64>,
+}
+
+#[derive(Default)]
+struct TrackerState {
+    encoding: usize,
+    quarantined: bool,
+    quarantine_epoch: usize,
+    waiter_wakeups: usize,
+    last_completion: Option<u64>,
+}
+
+fn recover_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Process-lifetime sink for trackers whose submission state is uncertain.
+#[derive(Default)]
+pub struct TrackerQuarantine {
+    trackers: Mutex<Vec<Arc<WholeStepTracker>>>,
+}
+
+impl TrackerQuarantine {
+    pub fn len(&self) -> usize {
+        recover_lock(&self.trackers).len()
+    }
+
+    fn retain(&self, tracker: Arc<WholeStepTracker>) {
+        let mut trackers = recover_lock(&self.trackers);
+        if !trackers.iter().any(|item| Arc::ptr_eq(item, &tracker)) {
+            trackers.push(tracker);
+        }
+    }
+}
+
+pub struct WholeStepTracker {
+    state: Mutex<TrackerState>,
+}
+
+impl WholeStepTracker {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(TrackerState::default()) })
+    }
+
+    pub fn snapshot(&self) -> TrackerSnapshot {
+        let state = recover_lock(&self.state);
+        TrackerSnapshot {
+            encoding: state.encoding,
+            quarantined: state.quarantined,
+            quarantine_epoch: state.quarantine_epoch,
+            waiter_wakeups: state.waiter_wakeups,
+            last_completion: state.last_completion,
+        }
+    }
+
+    pub fn acquire(
+        self: &Arc<Self>,
+        quarantine: Arc<TrackerQuarantine>,
+    ) -> Result<WholeStepLaunchPermit, TrackerAcquireError> {
+        let mut state = recover_lock(&self.state);
+        if state.quarantined {
+            return Err(TrackerAcquireError::Quarantined);
+        }
+        let Some(next) = state.encoding.checked_add(1) else {
+            state.quarantined = true;
+            state.quarantine_epoch = state.quarantine_epoch.saturating_add(1);
+            state.waiter_wakeups = state.waiter_wakeups.saturating_add(1);
+            drop(state);
+            quarantine.retain(Arc::clone(self));
+            return Err(TrackerAcquireError::EncodingOverflow);
+        };
+        state.encoding = next;
+        Ok(WholeStepLaunchPermit {
+            tracker: Arc::clone(self),
+            quarantine,
+            armed: true,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackerAcquireError {
+    Quarantined,
+    EncodingOverflow,
+}
+
+/// A single encoding reservation. An armed permit never silently decrements
+/// on Drop: absent positive NotSubmitted/completion evidence it quarantines.
+pub struct WholeStepLaunchPermit {
+    tracker: Arc<WholeStepTracker>,
+    quarantine: Arc<TrackerQuarantine>,
+    armed: bool,
+}
+
+impl WholeStepLaunchPermit {
+    fn decrement_encoding(&self, state: &mut TrackerState) -> bool {
+        if state.encoding == 0 {
+            state.quarantined = true;
+            state.quarantine_epoch = state.quarantine_epoch.saturating_add(1);
+            state.waiter_wakeups = state.waiter_wakeups.saturating_add(1);
+            return false;
+        }
+        state.encoding -= 1;
+        if state.encoding == 0 {
+            state.waiter_wakeups = state.waiter_wakeups.saturating_add(1);
+        }
+        true
+    }
+
+    pub fn release_not_submitted(mut self) {
+        let mut state = recover_lock(&self.tracker.state);
+        let valid = self.decrement_encoding(&mut state);
+        if !valid {
+            drop(state);
+            self.quarantine.retain(Arc::clone(&self.tracker));
+        }
+        self.armed = false;
+    }
+
+    fn finish_ok(&mut self, completion_id: u64) {
+        if !self.armed {
+            return;
+        }
+        let mut state = recover_lock(&self.tracker.state);
+        if self.decrement_encoding(&mut state) {
+            state.last_completion = Some(completion_id);
+        }
+        let must_quarantine = state.quarantined;
+        drop(state);
+        if must_quarantine {
+            self.quarantine.retain(Arc::clone(&self.tracker));
+        }
+        self.armed = false;
+    }
+
+    fn quarantine_now(&mut self) {
+        if !self.armed {
+            return;
+        }
+        {
+            let mut state = recover_lock(&self.tracker.state);
+            if !state.quarantined {
+                state.quarantined = true;
+                state.quarantine_epoch = state.quarantine_epoch.saturating_add(1);
+            }
+            let _ = self.decrement_encoding(&mut state);
+            state.waiter_wakeups = state.waiter_wakeups.saturating_add(1);
+        }
+        self.quarantine.retain(Arc::clone(&self.tracker));
+        self.armed = false;
+    }
+}
+
+impl Drop for WholeStepLaunchPermit {
+    fn drop(&mut self) {
+        // A permit dropped without explicit proof is an unknown submission.
+        self.quarantine_now();
+    }
+}
+
+/// Caller guard keeps the permit and the entire retained aggregate together
+/// until NotSubmitted is proven or a fenced submission owner accepts handoff.
+pub struct WholeStepLaunchGuard<T> {
+    permit: Option<WholeStepLaunchPermit>,
+    retained: Option<BindingLease<T>>,
+    phase: SharedPhase,
+}
+
+impl<T> WholeStepLaunchGuard<T> {
+    pub fn acquire(
+        tracker: &Arc<WholeStepTracker>,
+        retained: BindingLease<T>,
+        phase: SharedPhase,
+        tracker_quarantine: Arc<TrackerQuarantine>,
+    ) -> Result<Self, TrackerAcquireError> {
+        let permit = tracker.acquire(tracker_quarantine)?;
+        Ok(Self { permit: Some(permit), retained: Some(retained), phase })
+    }
+
+    pub fn handoff(mut self) -> Result<WholeStepSubmission<T>, Self> {
+        if self.phase.get() != Phase::FencedInFlight {
+            return Err(self);
+        }
+        let (Some(permit), Some(retained)) = (self.permit.take(), self.retained.take()) else {
+            return Err(self);
+        };
+        Ok(WholeStepSubmission {
+            permit: Some(permit),
+            retained: Some(retained),
+            phase: self.phase.clone(),
+        })
+    }
+}
+
+impl<T> Drop for WholeStepLaunchGuard<T> {
+    fn drop(&mut self) {
+        match self.phase.get() {
+            Phase::Prepared => {
+                if let Some(permit) = self.permit.take() {
+                    permit.release_not_submitted();
+                }
+                if let Some(retained) = self.retained.take() {
+                    retained.retire(Retirement::Completed);
+                }
+            }
+            Phase::Completed | Phase::TerminalFault => {
+                if let Some(permit) = self.permit.take() {
+                    permit.quarantine_now();
+                }
+                if let Some(retained) = self.retained.take() {
+                    retained.retire(Retirement::Uncertain);
+                }
+            }
+            Phase::SubmittingUnknown | Phase::IssuedUnfenced
+            | Phase::FencedInFlight | Phase::Uncertain => {
+                if let Some(permit) = self.permit.take() {
+                    permit.quarantine_now();
+                }
+                if let Some(retained) = self.retained.take() {
+                    retained.retire(Retirement::Uncertain);
+                }
+            }
+        }
+    }
+}
+
+/// Completion owner for the permit and retained aggregate after a fenced
+/// handoff. Drop is conservative; only explicit completion retires resources.
+pub struct WholeStepSubmission<T> {
+    permit: Option<WholeStepLaunchPermit>,
+    retained: Option<BindingLease<T>>,
+    phase: SharedPhase,
+}
+
+impl<T> WholeStepSubmission<T> {
+    pub fn observe_query(&self, complete: bool) -> bool {
+        complete
+    }
+
+    pub fn complete(mut self, completion_id: u64) {
+        if self.phase.get() == Phase::FencedInFlight {
+            let _ = self.phase.transition(Phase::Completed);
+        }
+        if let Some(mut permit) = self.permit.take() {
+            permit.finish_ok(completion_id);
+        }
+        if let Some(retained) = self.retained.take() {
+            retained.retire(Retirement::Completed);
+        }
+    }
+
+    pub fn mark_uncertain(mut self) {
+        let current = self.phase.get();
+        if current == Phase::FencedInFlight {
+            let _ = self.phase.transition(Phase::Uncertain);
+        }
+        if let Some(mut permit) = self.permit.take() {
+            permit.quarantine_now();
+        }
+        if let Some(retained) = self.retained.take() {
+            retained.retire(Retirement::Uncertain);
+        }
+    }
+}
+
+impl<T> Drop for WholeStepSubmission<T> {
+    fn drop(&mut self) {
+        if let Some(mut permit) = self.permit.take() {
+            permit.quarantine_now();
+        }
+        if let Some(retained) = self.retained.take() {
+            retained.retire(Retirement::Uncertain);
+        }
+    }
+}

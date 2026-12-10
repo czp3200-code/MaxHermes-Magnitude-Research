@@ -47,3 +47,29 @@ Date: 2026-12-10
 No resource may be released merely because an API returned an error. Release requires
 an explicit completion proof or a separately documented terminal-fault proof. Unknown
 or unwind states retain the complete resource aggregate.
+
+
+## Update — 2026-12-10, Phase A-2 continuation
+
+The earlier "Not yet proven" section above describes the state when that report was first written. The following later work supersedes the corresponding status items:
+
+### Completed in the CPU-only Harness
+
+- DG-01 through DG-08 now have per-Resource-ID quarantine/retirement assertions.
+- DG-08 has a Retirement Ledger that asserts the backend and caller IDs each retire exactly once in the successful fenced-handoff scenario.
+- Added `tests/pool_interleaving.rs` to model GraphPool/Replays `pending_drop`, EventPool `in_flight` / `deferred_destroy`, DirectSubmission GraphExec ownership, host-gated flight, and Context Closing/Teardown fault paths.
+- Run #62: 31/31 passed after correcting four expected IDs to match the actual Harness resource markers.
+- Run #64: 35/35 passed (2 library, 12 dual_guard, 9 ownership, 4 pool_interleaving, 8 whole_step_permit).
+
+### Research archive
+
+- Detailed source audit: `reports/Phase-A2-DG01-DG08-Ownership-Census-Pool-Teardown.md`
+- Archive commit: `7cc4d54bb1807aa3255ad3a898ef0e11f638c1ea`
+- Fixed upstream remains `d55e0b301857fac8f44dfac7db367a4d32c02b81`.
+
+### Still not proven / not implemented
+
+- No production Magnitude source file has been changed by this work.
+- The new pool/teardown tests are CPU-only models, not CUDA Driver API fault injection.
+- The minimal backend-issued and caller-retained RAII production guards are specified but not applied.
+- Production crate compile/test and RTX 3090 Ti validation remain separate gates.

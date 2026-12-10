@@ -21,10 +21,14 @@ fn mark(id: &'static str, drops: &Arc<AtomicUsize>) -> Mark {
 enum Step { Ok, Error, Panic }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FakeError(&'static str);
-struct Driver { steps: VecDeque<Step> }
+struct Driver { steps: VecDeque<Step>, panic_after_launch: bool }
 impl Driver {
     fn new(steps: impl IntoIterator<Item = Step>) -> Self {
-        Self { steps: steps.into_iter().collect() }
+        Self { steps: steps.into_iter().collect(), panic_after_launch: false }
+    }
+    fn with_after_launch_panic(mut self) -> Self {
+        self.panic_after_launch = true;
+        self
     }
     fn run(&mut self, name: &'static str) -> Result<(), FakeError> {
         match self.steps.pop_front().unwrap_or(Step::Ok) {
@@ -37,6 +41,11 @@ impl Driver {
 impl CompletionDriver for Driver {
     type Error = FakeError;
     fn graph_launch(&mut self) -> Result<(), Self::Error> { self.run("graph_launch") }
+    fn after_graph_launch(&mut self) {
+        if self.panic_after_launch {
+            panic!("injected panic after successful graph_launch and before record_done");
+        }
+    }
     fn record_done(&mut self) -> Result<(), Self::Error> { self.run("record_done") }
     fn record_end(&mut self) -> Result<(), Self::Error> { self.run("record_end") }
     fn flush(&mut self) -> Result<(), Self::Error> { self.run("flush") }
@@ -77,7 +86,31 @@ fn dg_01_launch_adapter_panic_quarantines_both_guards() {
 
 #[test]
 fn dg_02_panic_immediately_after_successful_graph_launch_is_fail_closed() {
-    assert_joint_unwind([Step::Ok, Step::Panic, Step::Ok, Step::Ok], Phase::IssuedUnfenced);
+    let backend_drops = Arc::new(AtomicUsize::new(0));
+    let caller_drops = Arc::new(AtomicUsize::new(0));
+    let quarantine = Arc::new(Quarantine::new());
+    let phase = SharedPhase::new();
+    let caller = CallerGuard::new(
+        BindingLease::new(vec![mark("binding-lease", &caller_drops)], Arc::clone(&quarantine)),
+        phase.clone(),
+    );
+    // graph_launch succeeds; the independent seam panics before record_done is entered.
+    let mut driver = Driver::new([Step::Ok, Step::Ok, Step::Ok, Step::Ok])
+        .with_after_launch_panic();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = issue_whole_step(
+            &mut driver,
+            vec![mark("graph-exec-and-event", &backend_drops)],
+            phase.clone(),
+            Arc::clone(&quarantine),
+        );
+    }));
+    assert!(result.is_err());
+    assert_eq!(phase.get(), Phase::IssuedUnfenced);
+    drop(caller);
+    assert_eq!(backend_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(caller_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(quarantine.len(), 2, "both ownership layers must be retained");
 }
 
 #[test]

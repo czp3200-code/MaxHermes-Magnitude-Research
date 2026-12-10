@@ -609,7 +609,7 @@ impl<T> Drop for WholeStepLaunchGuard<T> {
             }
             Phase::SubmittingUnknown | Phase::IssuedUnfenced
             | Phase::FencedInFlight | Phase::Uncertain => {
-                if let Some(permit) = self.permit.take() {
+                if let Some(mut permit) = self.permit.take() {
                     permit.quarantine_now();
                 }
                 if let Some(retained) = self.retained.take() {

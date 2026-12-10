@@ -232,3 +232,22 @@ This avoids treating an arbitrary CUDA driver-call error as proof that no work w
 4. Add the GraphPool pending-drop × EventPool deferred-destroy and Context Closing/Teardown interleavings.
 5. Add a production retirement ledger and non-panicking teardown report.
 6. Re-run CPU CI and then supported CUDA hardware tests; record hardware/runtime versions.
+
+
+### 11.5 Follow-up commits and CI corrections
+
+Additional production commits after the first archive checkpoint:
+
+- `a123044adf713c7968cdbf42c94f50e264433b76`: explicitly drop the backend guard's extra Arc after disarming (avoid ignored `Option::take` values).
+- `3b53072acf50bfcff5927d8b28acbd40ba2c343d`: explicitly drop caller guard owners after successful handoff.
+- `aaa03205dee76dfb9bf1f2599ec371ee56b87a79`: replace whole-workspace formatting gate with patch whitespace validation; the pinned source tree has broad pre-existing rustfmt deltas under the current stable toolchain, so formatting every file would create unrelated churn.
+- `ee30621d45bcfaec1a083a90ab1655410421d095`: add CPU-only unit tests for monotonic issuance transitions, NotSubmitted terminal handling, and unknown-state fail-closed behavior.
+- `e6bf2612c54bd9063accb058b8c2bd6f6010b654`: fetch full git history in CI so the fixed-upstream-to-HEAD whitespace diff is resolvable.
+
+CI observations:
+- Run #3 (`48451576537`) failed at the original whole-workspace `cargo fmt --check`; compile and tests were skipped. This was a repository-wide formatting gate failure, not a compile result.
+- Run #6 (`48451749554`) failed because the shallow checkout did not contain the pinned base commit for `git diff`; compile and tests were skipped.
+- Run #8 (`48451820632`) passed checkout, Rust installation, and patch whitespace validation; `cargo check` was still in progress at this archive update.
+- No production compile or test pass is claimed until Run #8 completes.
+
+The source change now routes actual `cuGraphLaunch` call errors to `OutcomeUnknown`; only failures proven to occur before the driver call are classified `NotSubmitted`. This is a conservative classification boundary, not a blanket claim that any CUDA error is terminal.

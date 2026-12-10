@@ -8,13 +8,63 @@ use std::{
     sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
 };
 
+#[derive(Default)]
+struct RetirementLedger(Mutex<Vec<&'static str>>);
+
+impl RetirementLedger {
+    fn record(&self, id: &'static str) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(id);
+    }
+
+    fn assert_exactly_once(&self, expected: &[&'static str]) {
+        let mut actual = self.0.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut expected = expected.to_vec();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected,
+            "each resource ID must have exactly one retirement event");
+    }
+}
+
 #[derive(Clone)]
-struct Mark { id: &'static str, drops: Arc<AtomicUsize> }
+struct Mark {
+    id: &'static str,
+    drops: Arc<AtomicUsize>,
+    retirement: Option<Arc<RetirementLedger>>,
+}
 impl Drop for Mark {
-    fn drop(&mut self) { self.drops.fetch_add(1, Ordering::SeqCst); }
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+        if let Some(ledger) = &self.retirement {
+            ledger.record(self.id);
+        }
+    }
 }
 fn mark(id: &'static str, drops: &Arc<AtomicUsize>) -> Mark {
-    Mark { id, drops: Arc::clone(drops) }
+    Mark { id, drops: Arc::clone(drops), retirement: None }
+}
+fn tracked_mark(
+    id: &'static str,
+    drops: &Arc<AtomicUsize>,
+    ledger: Arc<RetirementLedger>,
+) -> Mark {
+    Mark { id, drops: Arc::clone(drops), retirement: Some(ledger) }
+}
+
+fn assert_quarantine_ids(
+    quarantine: &Quarantine<Mark>,
+    expected: &[&'static str],
+) {
+    let mut actual = quarantine.inspect(|items| {
+        items.iter().map(|item| item.id).collect::<Vec<_>>()
+    });
+    let mut expected = expected.to_vec();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected,
+        "quarantine must contain each expected Resource ID exactly once");
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +127,7 @@ fn assert_joint_unwind(steps: [Step; 4], expected: Phase) {
     assert_eq!(backend_drops.load(Ordering::SeqCst), 0);
     assert_eq!(caller_drops.load(Ordering::SeqCst), 0);
     assert_eq!(quarantine.len(), 2, "both ownership layers must be retained");
+    assert_quarantine_ids(&quarantine, &["backend", "binding-lease"]);
 }
 
 #[test]
@@ -148,12 +199,7 @@ fn dg_06_backend_unwind_then_caller_unwind_quarantines_exactly_once() {
     let caller_result = catch_unwind(AssertUnwindSafe(|| drop(caller)));
     assert!(caller_result.is_ok());
     assert_eq!(quarantine.len(), 2);
-    let mut quarantined_ids = quarantine.inspect(|items| {
-        items.iter().map(|item| item.id).collect::<Vec<_>>()
-    });
-    quarantined_ids.sort_unstable();
-    assert_eq!(quarantined_ids, vec!["backend", "caller"],
-        "each distinct resource ID must appear in quarantine exactly once");
+    assert_quarantine_ids(&quarantine, &["backend", "caller"]);
     assert_eq!(backend_drops.load(Ordering::SeqCst), 0);
     assert_eq!(caller_drops.load(Ordering::SeqCst), 0);
 }
@@ -175,6 +221,7 @@ fn dg_07_handoff_before_fence_is_rejected_and_retained() {
     drop(rejected);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     assert_eq!(quarantine.len(), 1);
+    assert_quarantine_ids(&quarantine, &["caller"]);
 }
 
 #[test]
@@ -182,14 +229,22 @@ fn dg_08_fenced_handoff_has_one_retirement_owner() {
     let backend_drops = Arc::new(AtomicUsize::new(0));
     let caller_drops = Arc::new(AtomicUsize::new(0));
     let quarantine = Arc::new(Quarantine::new());
+    let retirement_ledger = Arc::new(RetirementLedger::default());
     let phase = SharedPhase::new();
     let caller = CallerGuard::new(
-        BindingLease::new(vec![mark("caller", &caller_drops)], Arc::clone(&quarantine)),
+        BindingLease::new(
+            vec![tracked_mark("caller", &caller_drops, Arc::clone(&retirement_ledger))],
+            Arc::clone(&quarantine),
+        ),
         phase.clone(),
     );
     let mut driver = Driver::new([Step::Ok, Step::Ok, Step::Ok, Step::Ok]);
-    let submission = issue_whole_step(&mut driver, vec![mark("backend", &backend_drops)],
-        phase.clone(), Arc::clone(&quarantine)).unwrap();
+    let submission = issue_whole_step(
+        &mut driver,
+        vec![tracked_mark("backend", &backend_drops, Arc::clone(&retirement_ledger))],
+        phase.clone(),
+        Arc::clone(&quarantine),
+    ).unwrap();
     let lease = match caller.handoff() {
         Ok(lease) => lease,
         Err(_) => panic!("fenced backend must permit handoff"),
@@ -199,6 +254,7 @@ fn dg_08_fenced_handoff_has_one_retirement_owner() {
     assert_eq!(backend_drops.load(Ordering::SeqCst), 1);
     assert_eq!(caller_drops.load(Ordering::SeqCst), 1);
     assert!(quarantine.is_empty());
+    retirement_ledger.assert_exactly_once(&["backend", "caller"]);
 }
 
 #[test]

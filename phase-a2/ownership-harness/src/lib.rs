@@ -444,6 +444,22 @@ impl WholeStepTracker {
         }
     }
 
+    /// Mark the tracker terminal after a fenced submission later becomes uncertain.
+    /// No encoding debit is changed here: the launch permit was already finished
+    /// when the completion fence was installed.
+    pub fn quarantine_terminal(self: &Arc<Self>, quarantine: Arc<TrackerQuarantine>) {
+        {
+            let mut state = recover_lock(&self.state);
+            if !state.quarantined {
+                state.quarantined = true;
+                state.quarantine_epoch = state.quarantine_epoch.saturating_add(1);
+            }
+            state.waiter_wakeups = state.waiter_wakeups.saturating_add(1);
+            self.waiters.notify_all();
+        }
+        quarantine.retain(Arc::clone(self));
+    }
+
     pub fn acquire(
         self: &Arc<Self>,
         quarantine: Arc<TrackerQuarantine>,
@@ -574,20 +590,33 @@ impl<T> WholeStepLaunchGuard<T> {
         Ok(Self { permit: Some(permit), retained: Some(retained), phase })
     }
 
-    pub fn handoff(mut self) -> Result<WholeStepSubmission<T>, Self> {
+    pub fn handoff(mut self, completion_id: u64) -> Result<WholeStepSubmission<T>, Self> {
         if self.phase.get() != Phase::FencedInFlight {
             return Err(self);
         }
-        let (Some(permit), Some(retained)) = (self.permit.take(), self.retained.take()) else {
+        let Some(mut permit) = self.permit.take() else {
+            return Err(self);
+        };
+        let tracker = Arc::clone(&permit.tracker);
+        let tracker_quarantine = Arc::clone(&permit.quarantine);
+        if !permit.finish_ok(completion_id) {
+            let _ = self.phase.transition(Phase::Uncertain);
+            return Err(self);
+        }
+        drop(permit);
+
+        let Some(retained) = self.retained.take() else {
+            tracker.quarantine_terminal(Arc::clone(&tracker_quarantine));
+            let _ = self.phase.transition(Phase::Uncertain);
             return Err(self);
         };
         Ok(WholeStepSubmission {
-            permit: Some(permit),
             retained: Some(retained),
             phase: self.phase.clone(),
+            tracker,
+            tracker_quarantine,
         })
-    }
-}
+    }}
 
 impl<T> Drop for WholeStepLaunchGuard<T> {
     fn drop(&mut self) {
@@ -620,12 +649,13 @@ impl<T> Drop for WholeStepLaunchGuard<T> {
     }
 }
 
-/// Completion owner for the permit and retained aggregate after a fenced
-/// handoff. Drop is conservative; only explicit completion retires resources.
+/// Completion owner for the retained aggregate after the launch permit has
+/// been finished against a positively installed completion fence.
 pub struct WholeStepSubmission<T> {
-    permit: Option<WholeStepLaunchPermit>,
     retained: Option<BindingLease<T>>,
     phase: SharedPhase,
+    tracker: Arc<WholeStepTracker>,
+    tracker_quarantine: Arc<TrackerQuarantine>,
 }
 
 impl<T> WholeStepSubmission<T> {
@@ -633,16 +663,13 @@ impl<T> WholeStepSubmission<T> {
         complete
     }
 
-    pub fn complete(mut self, completion_id: u64) {
-        let phase_is_fenced = self.phase.get() == Phase::FencedInFlight;
-        let safe_to_release = phase_is_fenced && self.permit.take()
-            .map_or(false, |mut permit| permit.finish_ok(completion_id));
+    /// Call only after a positive completion query or successful synchronize.
+    pub fn complete(mut self) {
+        let safe_to_release = self.phase.get() == Phase::FencedInFlight;
         if safe_to_release {
             let _ = self.phase.transition(Phase::Completed);
         } else {
-            if let Some(mut permit) = self.permit.take() {
-                permit.quarantine_now();
-            }
+            self.tracker.quarantine_terminal(Arc::clone(&self.tracker_quarantine));
             if self.phase.get() == Phase::FencedInFlight {
                 let _ = self.phase.transition(Phase::Uncertain);
             }
@@ -653,13 +680,10 @@ impl<T> WholeStepSubmission<T> {
     }
 
     pub fn mark_uncertain(mut self) {
-        let current = self.phase.get();
-        if current == Phase::FencedInFlight {
+        if self.phase.get() == Phase::FencedInFlight {
             let _ = self.phase.transition(Phase::Uncertain);
         }
-        if let Some(mut permit) = self.permit.take() {
-            permit.quarantine_now();
-        }
+        self.tracker.quarantine_terminal(Arc::clone(&self.tracker_quarantine));
         if let Some(retained) = self.retained.take() {
             retained.retire(Retirement::Uncertain);
         }
@@ -668,15 +692,12 @@ impl<T> WholeStepSubmission<T> {
 
 impl<T> Drop for WholeStepSubmission<T> {
     fn drop(&mut self) {
-        if let Some(mut permit) = self.permit.take() {
-            permit.quarantine_now();
-        }
         if let Some(retained) = self.retained.take() {
+            self.tracker.quarantine_terminal(Arc::clone(&self.tracker_quarantine));
             retained.retire(Retirement::Uncertain);
         }
     }
 }
-
 
 #[cfg(test)]
 mod whole_step_tracker_internal_tests {

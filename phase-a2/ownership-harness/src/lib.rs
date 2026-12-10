@@ -307,7 +307,7 @@ impl<T> BackendSubmission<T> {
 impl<T> Drop for BackendSubmission<T> {
     fn drop(&mut self) {
         if let Some(resources) = self.resources.take() {
-            self.phase.set(Phase::Uncertain);
+            self.phase.transition(Phase::Uncertain).expect("valid uncertain transition");
             self.quarantine.push_all(resources);
         }
     }

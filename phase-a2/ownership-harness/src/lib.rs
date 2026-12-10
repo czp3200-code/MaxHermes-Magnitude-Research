@@ -114,6 +114,15 @@ impl<T> Quarantine<T> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Inspect retained items while holding the quarantine lock.
+    /// Intended for ownership-census assertions in the CPU-only harness.
+    pub fn inspect<R>(&self, inspect: impl FnOnce(&[T]) -> R) -> R {
+        let guard = self.items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inspect(&guard)
+    }
 }
 
 impl<T> Default for Quarantine<T> {

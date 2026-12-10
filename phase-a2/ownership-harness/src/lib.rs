@@ -215,6 +215,9 @@ pub trait CompletionDriver {
     type Error;
 
     fn graph_launch(&mut self) -> Result<(), Self::Error>;
+    /// Test seam after launch has positively returned and before done-event recording.
+    /// Production adapters leave this as a no-op; CPU tests can inject a panic here.
+    fn after_graph_launch(&mut self) {}
     fn record_done(&mut self) -> Result<(), Self::Error>;
     fn record_end(&mut self) -> Result<(), Self::Error>;
     fn flush(&mut self) -> Result<(), Self::Error>;
@@ -335,6 +338,9 @@ where
     }
 
     phase.transition(Phase::IssuedUnfenced).expect("successful graph launch is issued");
+    // Keep this boundary distinct from record_done(): a panic here proves that
+    // GraphLaunch returned success, while no completion event has been recorded.
+    driver.after_graph_launch();
 
     if let Err(error) = driver.record_done() {
         return Err(IssueError::IssuedUnfenced(error));

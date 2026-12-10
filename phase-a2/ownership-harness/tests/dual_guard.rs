@@ -107,6 +107,7 @@ fn dg_02_panic_immediately_after_successful_graph_launch_is_fail_closed() {
     }));
     assert!(result.is_err());
     assert_eq!(phase.get(), Phase::IssuedUnfenced);
+    assert_eq!(driver.steps.len(), 3, "only graph_launch ran; record_done was never entered");
     drop(caller);
     assert_eq!(backend_drops.load(Ordering::SeqCst), 0);
     assert_eq!(caller_drops.load(Ordering::SeqCst), 0);

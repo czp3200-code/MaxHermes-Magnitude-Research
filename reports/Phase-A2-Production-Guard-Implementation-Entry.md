@@ -186,3 +186,49 @@ For each case assert resource IDs, owner counts, retirement count, quarantine co
 - Context teardown: source gap confirmed; production seam/report not yet implemented.
 - Harness Run #64: 35/35 PASS; model evidence only.
 - Production CI: no production patch commit exists, so no production CI result is claimed.
+
+
+## 11. Production implementation progress — 2026-12-10
+
+Production fork: `czp3200-code/magnitude`
+Production branch: `production/phase-a2-dual-guard`
+Fixed upstream remains: `d55e0b301857fac8f44dfac7db367a4d32c02b81`
+Production branch comparison at this checkpoint: 8 commits ahead, 0 behind.
+
+### 11.1 Changes committed (not yet accepted as validated)
+
+- `014756724862db328066bfaaa6d86514eb26d02e`: introduce shared `WholeStepIssuance` phases and backend RAII guard; retain GraphExec, host-gated permit, and event owners on uncertain unwind.
+- `de98dbba512ae4e57427eea4724d797e2cc2c252`: make caller permit finalization and quarantine accounting poison-tolerant and non-underflowing.
+- `6ada8c46a700e98daa1a9ab331bc0c8eb6a20ee4`: add caller retained-owner guard; keep the retained aggregate until NativeSubmission construction and permit handoff complete.
+- `128374f4719e03c23cf4e53150c43d590caa5482`: treat unknown issuance-state values as fail-closed.
+- `dc7b362f08077cfd0cc1bcb42db2aa653b967b6e`: make HostGatedFlightGuard lock-poison recovery non-panicking.
+- `40cf8d942eb79581019a81f48340d85e964ef297`: add dedicated production Rust validation workflow.
+- `af858e7ee38d83abc1e62428ca31c4e8e5586522`: distinguish pre-call GraphLaunch failures from errors returned by the driver call.
+- `fb7e273b327a7cf3d64501137b4d6958fbed43e4`: conservatively route ambiguous driver-call outcomes to IssuedUnfenced.
+
+### 11.2 Critical classification refinement
+
+The existing `GraphExec::launch` combined context entry, graph-launch symbol availability, and the actual driver call into one `Result`. The production path now uses `launch_with_outcome`:
+
+- Context-entry failure or missing GraphLaunch symbol: `NotSubmitted`.
+- Error returned by the actual GraphLaunch driver call: `OutcomeUnknown`, therefore quarantine.
+- Successful GraphLaunch: transition to `IssuedUnfenced` before post-launch event work.
+
+This avoids treating an arbitrary CUDA driver-call error as proof that no work was issued. The CUDA API's exact per-error terminal guarantees still require independent evidence; no error is declared terminal here.
+
+### 11.3 Validation status
+
+- A dedicated GitHub Actions workflow was added for `cargo fmt`, `cargo check -p seismic-cuda -p seismic-runtime`, and crate tests.
+- Workflow run #3 (`48451576537`) was observed in progress at this archive checkpoint.
+- No successful compile, formatting, test, Fake CUDA Driver, or hardware validation is claimed yet.
+- The current edits do not yet implement the full Fake CUDA Driver fault-injection matrix, retirement ledger, or Context Closing/Teardown report.
+- Harness Run #64 remains model-only evidence (35/35 PASS), not production validation.
+
+### 11.4 Next gates
+
+1. Complete and inspect production CI run #3; fix every compiler, formatting, and test failure before further claims.
+2. Add a narrow Fake CUDA Driver seam that injects panic and driver outcomes around GraphLaunch, done/end event records, flush, and submission construction.
+3. Verify exact owner counts and exactly-once retirement/quarantine across both guards.
+4. Add the GraphPool pending-drop × EventPool deferred-destroy and Context Closing/Teardown interleavings.
+5. Add a production retirement ledger and non-panicking teardown report.
+6. Re-run CPU CI and then supported CUDA hardware tests; record hardware/runtime versions.

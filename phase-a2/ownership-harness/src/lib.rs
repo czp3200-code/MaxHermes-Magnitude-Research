@@ -615,8 +615,10 @@ impl<T> WholeStepLaunchGuard<T> {
             phase: self.phase.clone(),
             tracker,
             tracker_quarantine,
+            completion_observed: false,
         })
-    }}
+    }
+}
 
 impl<T> Drop for WholeStepLaunchGuard<T> {
     fn drop(&mut self) {
@@ -656,16 +658,24 @@ pub struct WholeStepSubmission<T> {
     phase: SharedPhase,
     tracker: Arc<WholeStepTracker>,
     tracker_quarantine: Arc<TrackerQuarantine>,
+    completion_observed: bool,
 }
 
 impl<T> WholeStepSubmission<T> {
-    pub fn observe_query(&self, complete: bool) -> bool {
+    pub fn observe_query(&mut self, complete: bool) -> bool {
+        if complete {
+            self.completion_observed = true;
+        }
         complete
+    }
+
+    pub fn observe_synchronize_success(&mut self) {
+        self.completion_observed = true;
     }
 
     /// Call only after a positive completion query or successful synchronize.
     pub fn complete(mut self) {
-        let safe_to_release = self.phase.get() == Phase::FencedInFlight;
+        let safe_to_release = self.phase.get() == Phase::FencedInFlight && self.completion_observed;
         if safe_to_release {
             let _ = self.phase.transition(Phase::Completed);
         } else {

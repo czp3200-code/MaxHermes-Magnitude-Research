@@ -46,8 +46,36 @@ impl SharedPhase {
         Phase::from_raw(self.0.load(Ordering::Acquire))
     }
 
-    pub fn set(&self, phase: Phase) {
-        self.0.store(phase as u8, Ordering::Release);
+    /// Apply a checked, monotonic lifecycle transition.
+    ///
+    /// The only backward edge is SubmittingUnknown -> Prepared, and callers
+    /// may take it only after a positive NotSubmitted result from the adapter.
+    pub fn transition(&self, next: Phase) -> Result<(), Phase> {
+        loop {
+            let raw = self.0.load(Ordering::Acquire);
+            let current = Phase::from_raw(raw);
+            if current == next {
+                return Ok(());
+            }
+            let allowed = matches!(
+                (current, next),
+                (Phase::Prepared, Phase::SubmittingUnknown)
+                    | (Phase::SubmittingUnknown, Phase::Prepared)
+                    | (Phase::SubmittingUnknown, Phase::IssuedUnfenced)
+                    | (Phase::SubmittingUnknown, Phase::Uncertain)
+                    | (Phase::IssuedUnfenced, Phase::FencedInFlight)
+                    | (Phase::IssuedUnfenced, Phase::Uncertain)
+                    | (Phase::FencedInFlight, Phase::Completed)
+                    | (Phase::FencedInFlight, Phase::TerminalFault)
+                    | (Phase::FencedInFlight, Phase::Uncertain)
+            );
+            if !allowed {
+                return Err(current);
+            }
+            if self.0.compare_exchange(raw, next as u8, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -152,8 +180,16 @@ impl<T> CallerGuard<T> {
         Self { lease: Some(lease), phase }
     }
 
-    pub fn handoff(mut self) -> BindingLease<T> {
-        match self.lease.take() { Some(lease) => lease, None => unreachable!("caller guard already handed off") }
+    /// Transfer the retained aggregate only after the backend has installed
+    /// its completion fence and produced a submission owner.
+    pub fn handoff(mut self) -> Result<BindingLease<T>, Self> {
+        if self.phase.get() != Phase::FencedInFlight {
+            return Err(self);
+        }
+        match self.lease.take() {
+            Some(lease) => Ok(lease),
+            None => Err(self),
+        }
     }
 }
 
@@ -246,14 +282,14 @@ impl<T> BackendSubmission<T> {
         let resources = self.resources.take().unwrap_or_default();
         match outcome {
             Retirement::Completed | Retirement::TerminalFault => {
-                self.phase.set(match outcome {
+                self.phase.transition(match outcome {
                     Retirement::Completed => Phase::Completed,
                     _ => Phase::TerminalFault,
-                });
+                }).expect("valid terminal retirement transition");
                 drop(resources);
             }
             Retirement::Uncertain => {
-                self.phase.set(Phase::Uncertain);
+                self.phase.transition(Phase::Uncertain).expect("valid uncertain transition");
                 self.quarantine.push_all(resources);
             }
         }
@@ -291,14 +327,14 @@ where
     D: CompletionDriver,
 {
     let guard = BackendGuard::new(resources, phase.clone(), quarantine);
-    phase.set(Phase::SubmittingUnknown);
+    phase.transition(Phase::SubmittingUnknown).expect("launch starts from Prepared");
 
     if let Err(error) = driver.graph_launch() {
-        phase.set(Phase::Prepared);
+        phase.transition(Phase::Prepared).expect("launch error proves NotSubmitted");
         return Err(IssueError::NotSubmitted(error));
     }
 
-    phase.set(Phase::IssuedUnfenced);
+    phase.transition(Phase::IssuedUnfenced).expect("successful graph launch is issued");
 
     if let Err(error) = driver.record_done() {
         return Err(IssueError::IssuedUnfenced(error));
@@ -310,6 +346,6 @@ where
         return Err(IssueError::IssuedUnfenced(error));
     }
 
-    phase.set(Phase::FencedInFlight);
+    phase.transition(Phase::FencedInFlight).expect("completion fence installed");
     Ok(guard.disarm())
 }

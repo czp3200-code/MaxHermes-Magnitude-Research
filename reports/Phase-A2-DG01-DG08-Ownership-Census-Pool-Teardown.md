@@ -167,6 +167,20 @@ Run #64 的 2 项 Context teardown 模型测试通过。
 - FencedInFlight 后，只有 NativeSubmission 构造成功才完成 handoff。
 - handoff 失败或中途 panic 时不得让 retained aggregate 自然析构。
 
+### 5.2.1 Production permit Drop gap (A)
+
+文件：`inference/seismic/runtime/src/driver.rs`
+
+- `WholeStepLaunchPermit::quarantine_unfenced` 会设置 tracker quarantine、增加 global quarantine epoch、递减 encoding，并永久保留 tracker。
+- 但 `impl Drop for WholeStepLaunchPermit` 在 armed 时只递减 encoding 并唤醒 waiter；它不设置 quarantine，也不保留 tracker。
+- `CompiledWholeStep::launch` 的显式 `IssuedUnfenced` Result 分支调用 `permit.quarantine_unfenced`；Rust panic/unwind 不会自动转换为该 Result 分支。
+
+因此 caller guard 必须在 backend 调用前持有 permit 与 retained aggregate，并与 backend issuance phase 协同；仅依赖 permit 当前 Drop 不足以覆盖 post-launch unwind。
+
+源码位置：
+- [WholeStepLaunchPermit finish/quarantine/Drop](https://github.com/magnitudedev/magnitude/blob/d55e0b301857fac8f44dfac7db367a4d32c02b81/inference/seismic/runtime/src/driver.rs#L459-L535)
+- [CompiledWholeStep::launch result branches](https://github.com/magnitudedev/magnitude/blob/d55e0b301857fac8f44dfac7db367a4d32c02b81/inference/seismic/runtime/src/native/graph.rs#L8689-L8778)
+
 ### 5.3 Context teardown observability
 
 目标文件：`inference/seismic/backends/cuda/src/driver.rs`

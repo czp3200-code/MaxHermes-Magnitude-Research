@@ -148,6 +148,12 @@ fn dg_06_backend_unwind_then_caller_unwind_quarantines_exactly_once() {
     let caller_result = catch_unwind(AssertUnwindSafe(|| drop(caller)));
     assert!(caller_result.is_ok());
     assert_eq!(quarantine.len(), 2);
+    let mut quarantined_ids = quarantine.inspect(|items| {
+        items.iter().map(|item| item.id).collect::<Vec<_>>()
+    });
+    quarantined_ids.sort_unstable();
+    assert_eq!(quarantined_ids, vec!["backend", "caller"],
+        "each distinct resource ID must appear in quarantine exactly once");
     assert_eq!(backend_drops.load(Ordering::SeqCst), 0);
     assert_eq!(caller_drops.load(Ordering::SeqCst), 0);
 }

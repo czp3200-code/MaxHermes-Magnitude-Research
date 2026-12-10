@@ -634,14 +634,18 @@ impl<T> WholeStepSubmission<T> {
     }
 
     pub fn complete(mut self, completion_id: u64) {
-        let safe_to_release = self.permit.take()
+        let phase_is_fenced = self.phase.get() == Phase::FencedInFlight;
+        let safe_to_release = phase_is_fenced && self.permit.take()
             .map_or(false, |mut permit| permit.finish_ok(completion_id));
         if safe_to_release {
-            if self.phase.get() == Phase::FencedInFlight {
-                let _ = self.phase.transition(Phase::Completed);
+            let _ = self.phase.transition(Phase::Completed);
+        } else {
+            if let Some(mut permit) = self.permit.take() {
+                permit.quarantine_now();
             }
-        } else if self.phase.get() == Phase::FencedInFlight {
-            let _ = self.phase.transition(Phase::Uncertain);
+            if self.phase.get() == Phase::FencedInFlight {
+                let _ = self.phase.transition(Phase::Uncertain);
+            }
         }
         if let Some(retained) = self.retained.take() {
             retained.retire(if safe_to_release { Retirement::Completed } else { Retirement::Uncertain });
@@ -670,5 +674,41 @@ impl<T> Drop for WholeStepSubmission<T> {
         if let Some(retained) = self.retained.take() {
             retained.retire(Retirement::Uncertain);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod whole_step_tracker_internal_tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn poisoned_tracker_mutex_is_recovered_without_a_second_panic() {
+        let tracker = WholeStepTracker::new();
+        let poison_target = Arc::clone(&tracker);
+        let _ = thread::spawn(move || {
+            let _guard = poison_target.state.lock().unwrap();
+            panic!("intentionally poison tracker mutex");
+        }).join();
+
+        assert_eq!(tracker.snapshot().encoding, 0);
+        let quarantine = Arc::new(TrackerQuarantine::default());
+        let permit = tracker.acquire(Arc::clone(&quarantine)).unwrap();
+        assert!(permit.release_not_submitted());
+        assert_eq!(tracker.snapshot().encoding, 0);
+        assert!(!tracker.snapshot().quarantined);
+    }
+
+    #[test]
+    fn encoding_underflow_on_permit_drop_fails_closed() {
+        let tracker = WholeStepTracker::new();
+        let quarantine = Arc::new(TrackerQuarantine::default());
+        let permit = tracker.acquire(Arc::clone(&quarantine)).unwrap();
+        recover_lock(&tracker.state).encoding = 0;
+        drop(permit);
+
+        assert!(tracker.snapshot().quarantined);
+        assert_eq!(quarantine.len(), 1);
     }
 }

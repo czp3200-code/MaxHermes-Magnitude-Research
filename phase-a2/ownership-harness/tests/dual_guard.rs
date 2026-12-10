@@ -125,8 +125,9 @@ fn dg_07_handoff_before_fence_is_rejected_and_retained() {
     let phase = SharedPhase::new();
     let caller = CallerGuard::new(
         BindingLease::new(vec![mark("caller", &drops)], Arc::clone(&quarantine)),
-        phase,
+        phase.clone(),
     );
+    phase.transition(Phase::SubmittingUnknown).unwrap();
     let rejected = match caller.handoff() {
         Err(guard) => guard,
         Ok(_) => panic!("handoff must require FencedInFlight"),

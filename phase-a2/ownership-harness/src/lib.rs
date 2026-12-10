@@ -5,7 +5,7 @@
 
 use std::sync::{
     atomic::{AtomicU8, Ordering},
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,15 +408,33 @@ impl TrackerQuarantine {
 
 pub struct WholeStepTracker {
     state: Mutex<TrackerState>,
+    waiters: Condvar,
 }
 
 impl WholeStepTracker {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(TrackerState::default()) })
+        Arc::new(Self { state: Mutex::new(TrackerState::default()), waiters: Condvar::new() })
     }
 
     pub fn snapshot(&self) -> TrackerSnapshot {
         let state = recover_lock(&self.state);
+        TrackerSnapshot {
+            encoding: state.encoding,
+            quarantined: state.quarantined,
+            quarantine_epoch: state.quarantine_epoch,
+            waiter_wakeups: state.waiter_wakeups,
+            last_completion: state.last_completion,
+        }
+    }
+
+    /// Block until all encoders have retired or the tracker becomes terminal.
+    /// Quarantine wakes waiters even if other encoders remain outstanding.
+    pub fn wait_until_quiescent_or_quarantined(&self) -> TrackerSnapshot {
+        let mut state = recover_lock(&self.state);
+        while state.encoding != 0 && !state.quarantined {
+            state = self.waiters.wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
         TrackerSnapshot {
             encoding: state.encoding,
             quarantined: state.quarantined,
@@ -438,6 +456,7 @@ impl WholeStepTracker {
             state.quarantined = true;
             state.quarantine_epoch = state.quarantine_epoch.saturating_add(1);
             state.waiter_wakeups = state.waiter_wakeups.saturating_add(1);
+            self.waiters.notify_all();
             drop(state);
             quarantine.retain(Arc::clone(self));
             return Err(TrackerAcquireError::EncodingOverflow);
@@ -476,6 +495,7 @@ impl WholeStepLaunchPermit {
         state.encoding -= 1;
         if state.encoding == 0 {
             state.waiter_wakeups = state.waiter_wakeups.saturating_add(1);
+            self.tracker.waiters.notify_all();
         }
         true
     }
@@ -521,6 +541,7 @@ impl WholeStepLaunchPermit {
             }
             let _ = self.decrement_encoding(&mut state);
             state.waiter_wakeups = state.waiter_wakeups.saturating_add(1);
+            self.tracker.waiters.notify_all();
         }
         self.quarantine.retain(Arc::clone(&self.tracker));
         self.armed = false;

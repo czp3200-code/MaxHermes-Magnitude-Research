@@ -600,7 +600,7 @@ impl<T> Drop for WholeStepLaunchGuard<T> {
                 }
             }
             Phase::Completed | Phase::TerminalFault => {
-                if let Some(permit) = self.permit.take() {
+                if let Some(mut permit) = self.permit.take() {
                     permit.quarantine_now();
                 }
                 if let Some(retained) = self.retained.take() {

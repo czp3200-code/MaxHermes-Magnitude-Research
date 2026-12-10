@@ -127,7 +127,10 @@ fn dg_07_handoff_before_fence_is_rejected_and_retained() {
         BindingLease::new(vec![mark("caller", &drops)], Arc::clone(&quarantine)),
         phase,
     );
-    let rejected = caller.handoff().expect_err("handoff must require FencedInFlight");
+    let rejected = match caller.handoff() {
+        Err(guard) => guard,
+        Ok(_) => panic!("handoff must require FencedInFlight"),
+    };
     drop(rejected);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     assert_eq!(quarantine.len(), 1);

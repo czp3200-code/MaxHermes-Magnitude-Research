@@ -58,14 +58,18 @@ fn permit_is_released_only_for_prepared_or_proven_not_submitted() {
     let debit = Arc::new(AtomicUsize::new(0));
     let retained_quarantine = Arc::new(Quarantine::new());
 
+    let phase = SharedPhase::new();
     let guard = WholeStepLaunchGuard::acquire(
         &tracker,
         retained(&drops, &debit, Arc::clone(&retained_quarantine)),
-        phase_at(Phase::Prepared),
+        phase.clone(),
         Arc::clone(&tracker_quarantine),
     ).unwrap();
 
     assert_eq!(tracker.snapshot().encoding, 1);
+    phase.transition(Phase::SubmittingUnknown).unwrap();
+    // The adapter returned a positive NotSubmitted result.
+    phase.transition(Phase::Prepared).unwrap();
     drop(guard);
 
     let state = tracker.snapshot();

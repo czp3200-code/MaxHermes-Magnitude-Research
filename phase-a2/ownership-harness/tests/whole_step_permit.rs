@@ -214,3 +214,55 @@ fn quarantine_wakes_waiter_even_while_another_encoding_remains() {
     assert_eq!(tracker.snapshot().encoding, 0);
     assert_eq!(tracker_quarantine.len(), 1, "tracker is retained exactly once");
 }
+
+
+#[test]
+fn handoff_before_fence_is_rejected_and_fails_closed_on_drop() {
+    let tracker = WholeStepTracker::new();
+    let tracker_quarantine = Arc::new(TrackerQuarantine::default());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let debit = Arc::new(AtomicUsize::new(0));
+    let retained_quarantine = Arc::new(Quarantine::new());
+
+    let guard = WholeStepLaunchGuard::acquire(
+        &tracker,
+        retained(&drops, &debit, Arc::clone(&retained_quarantine)),
+        phase_at(Phase::SubmittingUnknown),
+        Arc::clone(&tracker_quarantine),
+    ).unwrap();
+
+    let rejected = guard.handoff(42).err().expect("handoff requires FencedInFlight");
+    drop(rejected);
+
+    assert!(tracker.snapshot().quarantined);
+    assert_eq!(tracker_quarantine.len(), 1);
+    assert_eq!(retained_quarantine.len(), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(debit.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn completion_owner_cannot_retire_without_positive_completion_evidence() {
+    let tracker = WholeStepTracker::new();
+    let tracker_quarantine = Arc::new(TrackerQuarantine::default());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let debit = Arc::new(AtomicUsize::new(0));
+    let retained_quarantine = Arc::new(Quarantine::new());
+
+    let guard = WholeStepLaunchGuard::acquire(
+        &tracker,
+        retained(&drops, &debit, Arc::clone(&retained_quarantine)),
+        phase_at(Phase::FencedInFlight),
+        Arc::clone(&tracker_quarantine),
+    ).unwrap();
+    let submission = guard.handoff(99).ok().unwrap();
+
+    // Calling complete without query=true or successful synchronize is not proof.
+    submission.complete();
+
+    assert!(tracker.snapshot().quarantined);
+    assert_eq!(tracker_quarantine.len(), 1);
+    assert_eq!(retained_quarantine.len(), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(debit.load(Ordering::SeqCst), 1);
+}

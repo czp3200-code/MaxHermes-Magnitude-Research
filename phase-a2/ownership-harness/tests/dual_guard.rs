@@ -149,7 +149,10 @@ fn dg_08_fenced_handoff_has_one_retirement_owner() {
     let mut driver = Driver::new([Step::Ok, Step::Ok, Step::Ok, Step::Ok]);
     let submission = issue_whole_step(&mut driver, vec![mark("backend", &backend_drops)],
         phase.clone(), Arc::clone(&quarantine)).unwrap();
-    let lease = caller.handoff().expect("fenced backend permits handoff");
+    let lease = match caller.handoff() {
+        Ok(lease) => lease,
+        Err(_) => panic!("fenced backend must permit handoff"),
+    };
     submission.retire(Retirement::Completed);
     lease.retire(Retirement::Completed);
     assert_eq!(backend_drops.load(Ordering::SeqCst), 1);

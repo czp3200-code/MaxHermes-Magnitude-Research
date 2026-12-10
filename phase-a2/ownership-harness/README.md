@@ -39,3 +39,17 @@ The current execution environment used to author this branch has no Rust toolcha
 (`rustc` / `cargo` unavailable). Therefore no local test pass is claimed.
 The GitHub Actions result must be inspected before treating this harness as
 validated.
+
+
+## Latest validated status — 2026-12-10
+
+GitHub Actions Run #64 passed **35/35**:
+- 2 library unit tests
+- 12 dual-guard tests (DG-01–DG-12)
+- 9 ownership tests
+- 4 GraphPool × EventPool × Context teardown model tests
+- 8 WholeStep permit/tracker tests
+
+DG-01–DG-08 now include per-Resource-ID census assertions. DG-08 additionally checks a Retirement Ledger for exactly one retirement event per expected resource ID in the successful fenced-handoff scenario.
+
+`tests/pool_interleaving.rs` is a CPU-only lifecycle model. It does not call CUDA, inject real Driver API errors, or prove GPU completion semantics. The Harness remains separate from Magnitude production code; the immutable upstream baseline is unchanged.

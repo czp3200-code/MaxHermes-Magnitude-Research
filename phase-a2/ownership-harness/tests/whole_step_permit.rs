@@ -147,15 +147,16 @@ fn fenced_in_flight_does_not_retire_until_positive_completion_evidence() {
         phase,
         Arc::clone(&tracker_quarantine),
     ).unwrap();
-    let submission = guard.handoff().ok().expect("fenced handoff must succeed");
+    let mut submission = guard.handoff(42).ok().expect("fenced handoff must succeed");
 
     assert!(!submission.observe_query(false));
-    assert_eq!(tracker.snapshot().encoding, 1);
+    assert_eq!(tracker.snapshot().encoding, 0, "permit ends when the fence is installed");
+    assert_eq!(tracker.snapshot().last_completion, Some(42));
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     assert_eq!(debit.load(Ordering::SeqCst), 1);
 
     assert!(submission.observe_query(true));
-    submission.complete(42);
+    submission.complete();
 
     let state = tracker.snapshot();
     assert_eq!(state.encoding, 0);
@@ -180,7 +181,7 @@ fn completion_query_error_can_be_classified_as_uncertain_without_releasing_resou
         phase_at(Phase::FencedInFlight),
         Arc::clone(&tracker_quarantine),
     ).unwrap();
-    let submission = guard.handoff().ok().unwrap();
+    let submission = guard.handoff(42).ok().unwrap();
     submission.mark_uncertain();
 
     assert!(tracker.snapshot().quarantined);

@@ -127,7 +127,7 @@ fn assert_joint_unwind(steps: [Step; 4], expected: Phase) {
     assert_eq!(backend_drops.load(Ordering::SeqCst), 0);
     assert_eq!(caller_drops.load(Ordering::SeqCst), 0);
     assert_eq!(quarantine.len(), 2, "both ownership layers must be retained");
-    assert_quarantine_ids(&quarantine, &["backend", "binding-lease"]);
+    assert_quarantine_ids(&quarantine, &["graph-exec-and-event", "binding-lease"]);
 }
 
 #[test]
